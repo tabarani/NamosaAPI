@@ -97,6 +97,12 @@ $path = str_replace($scriptName, '', $requestUri);
 $path = strtok($path, '?');
 $path = '/' . trim($path, '/');
 
+// Support index.php?q=/path routing for servers without clean-URL rewrites
+// (and to bypass Gibbon's .htaccess interception of module subpaths).
+if (($path === '/' || $path === '') && !empty($_GET['q'])) {
+    $path = '/' . trim((string) $_GET['q'], '/');
+}
+
 // Route mapping
 $routes = [
     // Authentication

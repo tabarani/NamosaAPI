@@ -97,6 +97,12 @@ $path = str_replace($scriptName, '', $requestUri);
 $path = strtok($path, '?');
 $path = '/' . trim($path, '/');
 
+// Support index.php?q=/path routing for servers without clean-URL rewrites
+// (and to bypass Gibbon's .htaccess interception of module subpaths).
+if (($path === '/' || $path === '') && !empty($_GET['q'])) {
+    $path = '/' . trim((string) $_GET['q'], '/');
+}
+
 // Route mapping
 $routes = [
     // Authentication
@@ -111,6 +117,16 @@ $routes = [
     'GET /students/([0-9]+)/parents/?' => ['controller' => 'StudentController', 'method' => 'getParents', 'auth' => true, 'param' => 'id'],
     'GET /students/([0-9]+)/siblings/?' => ['controller' => 'StudentController', 'method' => 'getSiblings', 'auth' => true, 'param' => 'id'],
     
+    // Finance (Gibbon core Finance module - read-only billing data)
+    'GET /finance/invoices' => ['controller' => 'FinanceController', 'method' => 'index', 'auth' => true, 'scopes' => ['finance:read']],
+    'GET /finance/invoices/([0-9]+)/?' => ['controller' => 'FinanceController', 'method' => 'show', 'auth' => true, 'scopes' => ['finance:read'], 'param' => 'id'],
+    'GET /finance/receipts' => ['controller' => 'FinanceController', 'method' => 'receipts', 'auth' => true, 'scopes' => ['finance:read']],
+
+    // ERP modules (read-mostly; ledger writes stay server-side in the modules)
+    'GET /erp/balance' => ['controller' => 'ErpController', 'method' => 'balance', 'auth' => true, 'scopes' => ['erp:read']],
+    'GET /erp/assets' => ['controller' => 'ErpController', 'method' => 'assets', 'auth' => true, 'scopes' => ['erp:read']],
+    'GET /erp/transport/billing-status' => ['controller' => 'ErpController', 'method' => 'transportBillingStatus', 'auth' => true, 'scopes' => ['erp:read']],
+
     // Add more routes here...
 ];
 

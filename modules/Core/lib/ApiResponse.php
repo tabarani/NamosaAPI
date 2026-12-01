@@ -10,7 +10,12 @@
  *   "error": {
  *     "code": "AUTH_001",
  *     "message": "Human-readable message",
- *     "details": {...}
+ *     "cause": "What most likely went wrong",
+ *     "fix": "What the caller can do",
+ *     "retryable": false,
+ *     "fields": {...},        (validation errors only)
+ *     "retry_after": 30,      (rate limits and temporary failures)
+ *     "details": {...}        (development mode only)
  *   },
  *   "correlation_id": "unique-request-id"
  * }
@@ -59,6 +64,43 @@ class ApiResponse
         
         // Method errors (405)
         'METHOD_NOT_ALLOWED' => 'METHOD_001',
+    ];
+
+    /**
+     * Plain-language hints per error type: what most likely went wrong (cause),
+     * what the caller can do (fix) and whether repeating the same request can work (retryable).
+     * Keys are the symbolic names used in ERROR_CODES, or the HTTP status as a fallback.
+     */
+    const ERROR_HINTS = [
+        'UNAUTHORIZED' => ['cause' => 'No valid sign-in was sent with the request.', 'fix' => 'Send a header "Authorization: Bearer <token>" with a token from the login endpoint.', 'retryable' => false],
+        'INVALID_TOKEN' => ['cause' => 'The token is malformed or was not issued by this server.', 'fix' => 'Log in again to get a new token.', 'retryable' => false],
+        'EXPIRED_TOKEN' => ['cause' => 'The token has passed its expiry time.', 'fix' => 'Log in again, or use the refresh endpoint if you have a refresh token.', 'retryable' => false],
+        'MISSING_AUTH_HEADER' => ['cause' => 'The Authorization header was not sent.', 'fix' => 'Add "Authorization: Bearer <token>" to the request.', 'retryable' => false],
+        'FORBIDDEN' => ['cause' => 'You are signed in, but this account is not allowed to do this.', 'fix' => 'Ask an administrator to grant the permission, or use an account that has it.', 'retryable' => false],
+        'INSUFFICIENT_PERMISSIONS' => ['cause' => 'The token does not carry the scope this endpoint needs.', 'fix' => 'Request a token with the required scope.', 'retryable' => false],
+        'ACCESS_DENIED' => ['cause' => 'Access to this resource is not allowed for this account.', 'fix' => 'Ask an administrator for access.', 'retryable' => false],
+        'VALIDATION_ERROR' => ['cause' => 'One or more values in the request are missing or not valid.', 'fix' => 'Correct the fields listed in "fields" and send the request again.', 'retryable' => false],
+        'MISSING_REQUIRED_FIELD' => ['cause' => 'A required field was not sent.', 'fix' => 'Add the missing field and send the request again.', 'retryable' => false],
+        'INVALID_FORMAT' => ['cause' => 'A value is not in the expected format.', 'fix' => 'Check the format in the API reference and send the request again.', 'retryable' => false],
+        'INVALID_PARAMETER' => ['cause' => 'A query or path parameter is not valid.', 'fix' => 'Check the parameter against the API reference.', 'retryable' => false],
+        'NOT_FOUND' => ['cause' => 'Nothing exists at this address or with this ID.', 'fix' => 'Check the URL and the ID. The record may have been deleted or may belong to another school.', 'retryable' => false],
+        'RESOURCE_NOT_FOUND' => ['cause' => 'No record matches this ID.', 'fix' => 'Check the ID. The record may have been deleted.', 'retryable' => false],
+        'METHOD_NOT_ALLOWED' => ['cause' => 'This endpoint does not accept this HTTP method.', 'fix' => 'Use the method listed in the API reference.', 'retryable' => false],
+        'RATE_LIMIT_EXCEEDED' => ['cause' => 'Too many requests were sent in a short time.', 'fix' => 'Wait for the time in retry_after, then send the request again.', 'retryable' => true],
+        'TOO_MANY_REQUESTS' => ['cause' => 'Too many requests were sent in a short time.', 'fix' => 'Wait for the time in retry_after, then send the request again.', 'retryable' => true],
+        'INTERNAL_ERROR' => ['cause' => 'The server hit an unexpected problem. It is not caused by your request.', 'fix' => 'Try again in a moment. If it keeps happening, send the correlation_id to the administrator.', 'retryable' => true],
+        'SERVICE_UNAVAILABLE' => ['cause' => 'The service is switched off or temporarily unavailable.', 'fix' => 'Try again in a few minutes.', 'retryable' => true],
+        'DATABASE_ERROR' => ['cause' => 'The server could not reach its database.', 'fix' => 'Try again in a moment. If it keeps happening, send the correlation_id to the administrator.', 'retryable' => true],
+        'EXTERNAL_SERVICE_ERROR' => ['cause' => 'A service this API depends on did not answer.', 'fix' => 'Try again in a moment.', 'retryable' => true],
+    ];
+
+    /**
+     * Fallback hints by HTTP status, used when the error type has no entry above.
+     */
+    const STATUS_HINT_TYPES = [
+        400 => 'VALIDATION_ERROR', 401 => 'UNAUTHORIZED', 403 => 'FORBIDDEN', 404 => 'NOT_FOUND',
+        405 => 'METHOD_NOT_ALLOWED', 429 => 'TOO_MANY_REQUESTS', 500 => 'INTERNAL_ERROR',
+        502 => 'EXTERNAL_SERVICE_ERROR', 503 => 'SERVICE_UNAVAILABLE', 504 => 'EXTERNAL_SERVICE_ERROR',
     ];
 
     /**
@@ -125,29 +167,64 @@ class ApiResponse
             $errorCode = self::getErrorCodeFromStatus($statusCode);
         }
         
-        // Build error response
+        // Work out the hint type: the symbolic name if we know it, else the HTTP status
+        $type = isset(self::ERROR_HINTS[$errorCode]) ? $errorCode : (self::STATUS_HINT_TYPES[$statusCode] ?? 'INTERNAL_ERROR');
+        $hint = self::ERROR_HINTS[$type];
+
+        // Fields and retry_after are safe for callers and are always shown (they are what the caller needs to act).
+        // Everything else in $details stays development-only.
+        $safe = [];
+        $rest = is_array($details) ? $details : null;
+        if (is_array($details)) {
+            foreach (['fields', 'retry_after'] as $key) {
+                if (array_key_exists($key, $details)) {
+                    $safe[$key] = $details[$key];
+                    unset($rest[$key]);
+                }
+            }
+            if (empty($rest)) {
+                $rest = null;
+            }
+        } elseif ($details !== null) {
+            $rest = $details;
+        }
+
+        // Build error response (code and message are unchanged, new keys are added)
+        $error = [
+            'code' => $errorCode,
+            'message' => $message,
+            'cause' => $hint['cause'],
+            'fix' => $hint['fix'],
+            'retryable' => $hint['retryable'],
+        ];
+        if (isset($safe['fields'])) {
+            $error['fields'] = $safe['fields'];
+        }
+        if (isset($safe['retry_after'])) {
+            $error['retry_after'] = (int) $safe['retry_after'];
+            header('Retry-After: ' . (int) $safe['retry_after']);
+        } elseif ($hint['retryable'] && $statusCode >= 500) {
+            $error['retry_after'] = 5;
+        }
+
         $response = [
-            'error' => [
-                'code' => $errorCode,
-                'message' => $message,
-            ],
+            'error' => $error,
             'correlation_id' => $correlationId
         ];
-        
-        // Add details only in non-production mode or if explicitly safe
-        if ($details !== null && !self::isProductionMode()) {
-            $response['error']['details'] = $details;
-        } elseif ($details !== null && self::isProductionMode()) {
-            // In production, log details but don't expose them
+
+        // Technical details only in non-production mode; in production they go to the log
+        if ($rest !== null && !self::isProductionMode()) {
+            $response['error']['details'] = $rest;
+        } elseif ($rest !== null) {
             error_log(sprintf(
                 "[API Error] CorrelationID: %s | Code: %s | Message: %s | Details: %s",
                 $correlationId,
                 $errorCode,
                 $message,
-                json_encode($details)
+                json_encode($rest)
             ));
         }
-        
+
         self::sendJson($response, $statusCode);
     }
 
@@ -177,6 +254,23 @@ class ApiResponse
         }
         
         self::sendJson($response, $statusCode);
+    }
+
+    /**
+     * Send a list response. An empty list is a normal success: same shape as a full one,
+     * with a message and meta.empty so clients can show an empty state instead of guessing.
+     *
+     * @param array $items List of records (may be empty)
+     * @param array $meta Optional metadata (pagination, filters)
+     * @param string $emptyMessage Message used when the list is empty
+     * @return void
+     */
+    public static function collection($items = [], $meta = [], $emptyMessage = 'No results found')
+    {
+        $items = is_array($items) ? array_values($items) : [];
+        $meta['count'] = count($items);
+        $meta['empty'] = count($items) === 0;
+        self::success($items, $meta['empty'] ? $emptyMessage : 'Success', 200, $meta);
     }
 
     /**
